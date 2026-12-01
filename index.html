@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Pomidor – joystick</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@600&display=swap" rel="stylesheet" />
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #fff; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font-family: "Inter", system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none;
+  }
+
+  /* Układ 1:1 z Figmy (ramka "avatar", przesunięta do 0,0) */
+  .stage { position: relative; width: 468px; height: 234px; }
+
+  .hero {
+    position: absolute; left: 0; top: 0; width: 234px; height: 234px;
+    background: #fff; border: 1px solid #000; border-radius: 27px; overflow: hidden;
+  }
+  .hero canvas { display: block; width: 100%; height: 100%; }
+
+  .panel { transition: opacity .2s ease; }
+  .panel.locked { opacity: .55; pointer-events: none; }
+
+  /* Joystick 147×147 */
+  .joystick {
+    position: absolute; left: 264px; top: 0; width: 147px; height: 147px;
+    background: #000; border-radius: 20px; touch-action: none; cursor: grab;
+  }
+  .joystick.dragging { cursor: grabbing; }
+  .joystick .dot {
+    position: absolute; width: 10.58px; height: 10.58px; margin: -5.29px 0 0 -5.29px;
+    border-radius: 50%; background: rgba(217, 217, 217, .2); pointer-events: none;
+  }
+  .joystick .ball {
+    position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px;
+    border-radius: 50%; background: #FFF8F8; pointer-events: none;
+  }
+
+  /* Suwak poziomy 147×25 */
+  .hslider {
+    position: absolute; left: 264px; top: 167px; width: 147px; height: 25px;
+    touch-action: none; cursor: pointer;
+  }
+  .hslider .track { position: absolute; left: 0; right: 0; top: 4px; bottom: 4px; background: #000; border-radius: 38px; }
+  .hslider .thumb {
+    position: absolute; top: 0; width: 10px; height: 25px; margin-left: -5px;
+    background: #fff; border: 1px solid #000; border-radius: 17px;
+  }
+
+  /* Suwak pionowy 25×147 */
+  .vslider {
+    position: absolute; left: 435px; top: 0; width: 25px; height: 147px;
+    touch-action: none; cursor: pointer;
+  }
+  .vslider .track { position: absolute; top: 0; bottom: 0; left: 4px; right: 4px; background: #000; border-radius: 38px; }
+  .vslider .thumb {
+    position: absolute; left: 0; width: 25px; height: 10px; margin-top: -5px;
+    background: #fff; border: 1px solid #000; border-radius: 17px;
+  }
+
+  /* Follow mouse */
+  .follow-label {
+    position: absolute; left: 265px; top: 211px; margin: 0;
+    font-size: 12px; font-weight: 600; letter-spacing: -0.6px; line-height: 15px; color: #000;
+    white-space: nowrap;
+  }
+  .toggle {
+    position: absolute; left: 375px; top: 209px; width: 41px; height: 19px; padding: 0;
+    border: 1px solid #000; border-radius: 9.5px; background: #fff; cursor: pointer;
+    transition: background .18s ease;
+  }
+  .toggle::after {
+    content: ""; position: absolute; top: 1px; left: 1px; width: 15px; height: 15px;
+    border-radius: 50%; background: #000; transition: transform .18s ease, background .18s ease;
+  }
+  .toggle[aria-checked="true"] { background: #000; }
+  .toggle[aria-checked="true"]::after { background: #fff; transform: translateX(22px); }
+  .toggle:focus-visible { outline: 2px solid #000; outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="hero"><canvas id="rive-canvas"></canvas></div>
+
+    <div class="panel" id="panel">
+      <div class="joystick" id="joystick" aria-label="Pozycja oczu (2D)">
+        <div class="ball" id="ball"></div>
+      </div>
+      <div class="vslider" id="vslider" role="slider" aria-label="Oczy góra–dół" aria-valuemin="0" aria-valuemax="100">
+        <div class="track"></div><div class="thumb" id="vthumb"></div>
+      </div>
+      <div class="hslider" id="hslider" role="slider" aria-label="Oczy lewo–prawo" aria-valuemin="0" aria-valuemax="100">
+        <div class="track"></div><div class="thumb" id="hthumb"></div>
+      </div>
+    </div>
+
+    <p class="follow-label">Follow mouse</p>
+    <button class="toggle" id="follow" role="switch" aria-checked="false" aria-label="Follow mouse"></button>
+  </div>
+
+<script src="https://unpkg.com/@rive-app/webgl2@2.55.1/rive.js"></script>
+<script>
+(() => {
+  const canvas  = document.getElementById('rive-canvas');
+  const panel   = document.getElementById('panel');
+  const joy     = document.getElementById('joystick');
+  const ball    = document.getElementById('ball');
+  const hslider = document.getElementById('hslider');
+  const vslider = document.getElementById('vslider');
+  const hthumb  = document.getElementById('hthumb');
+  const vthumb  = document.getElementById('vthumb');
+  const toggle  = document.getElementById('follow');
+
+  // ---- Stan: pozycja znormalizowana 0..1 (x: lewo→prawo, y: góra→dół) ----
+  const pos = { x: 0.5, y: 0.5 };
+  let followMouse = false;
+
+  // ---- Rive ----
+  const fit = rive.Fit.Contain, alignment = rive.Alignment.Center;
+  const r = new rive.Rive({
+    src: 'pomidor.riv',
+    canvas,
+    artboard: 'Artboard 1',
+    stateMachines: 'State Machine 1',
+    autoplay: true,
+    autoBind: true,
+    layout: new rive.Layout({ fit, alignment }),
+    onLoad: () => {
+      r.resizeDrawingSurfaceToCanvas(); // uwzględnia devicePixelRatio
+      sendToRive();
+    },
+  });
+
+  const ro = new ResizeObserver(() => r.resizeDrawingSurfaceToCanvas());
+  ro.observe(canvas);
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener?.('change', () => r.resizeDrawingSurfaceToCanvas());
+
+  // Przelicza artboard ↔ współrzędne klienta (Fit.Contain + Alignment.Center)
+  function geometry() {
+    const b = r.bounds; // {minX,minY,maxX,maxY}
+    const rect = canvas.getBoundingClientRect();
+    const aw = b.maxX - b.minX, ah = b.maxY - b.minY;
+    const s = Math.min(rect.width / aw, rect.height / ah);
+    return { b, rect, aw, ah, s,
+      ox: rect.left + (rect.width - aw * s) / 2,
+      oy: rect.top  + (rect.height - ah * s) / 2 };
+  }
+
+  // Normalizowana pozycja → syntetyczny pointerMove w przestrzeni artboardu
+  function sendToRive() {
+    if (followMouse || !r.bounds) return;
+    const g = geometry();
+    const ax = g.b.minX + pos.x * g.aw;
+    const ay = g.b.minY + pos.y * g.ah;
+    const ev = new MouseEvent('mousemove', {
+      bubbles: true, cancelable: true, view: window,
+      clientX: g.ox + (ax - g.b.minX) * g.s,
+      clientY: g.oy + (ay - g.b.minY) * g.s,
+    });
+    canvas.dispatchEvent(ev);
+  }
+
+  // ---- Blokada prawdziwego ruchu myszy na canvasie, gdy Follow mouse = OFF ----
+  // Listener w fazie capture na window zatrzymuje zdarzenie zanim dotrze do canvasa.
+  const MOVE_EVENTS = ['mousemove', 'mouseover', 'mouseout', 'touchmove'];
+  MOVE_EVENTS.forEach(type => window.addEventListener(type, e => {
+    if (!followMouse && e.isTrusted && e.target === canvas) e.stopImmediatePropagation();
+  }, { capture: true, passive: true }));
+
+  // Kliknięcia przechodzą do listenerów z pliku .riv; po puszczeniu przywracamy pozycję joysticka.
+  window.addEventListener('mouseup', e => {
+    if (!followMouse && e.target === canvas) requestAnimationFrame(sendToRive);
+  });
+  window.addEventListener('touchend', e => {
+    if (!followMouse && e.target === canvas) requestAnimationFrame(sendToRive);
+  });
+
+  // Follow mouse = ON: panel pokazuje bieżącą pozycję kursora nad canvasem
+  canvas.addEventListener('mousemove', e => {
+    if (!followMouse || !e.isTrusted || !r.bounds) return;
+    const g = geometry();
+    pos.x = clamp01((e.clientX - g.ox) / (g.aw * g.s));
+    pos.y = clamp01((e.clientY - g.oy) / (g.ah * g.s));
+    renderUI();
+  });
+
+  // ---- UI ----
+  const clamp01 = v => Math.min(1, Math.max(0, v));
+  // Zakres ruchu kulki = obrys siatki kropek z Figmy
+  const J_MIN = 25.29, J_MAX = 121.71;
+  const S_MIN = 5, S_MAX = 142; // środek kciuka suwaka (10px) w torze 147px
+
+  [25.29, 73.5, 121.71].forEach(y => [25.29, 73.5, 121.71].forEach(x => {
+    const d = document.createElement('div');
+    d.className = 'dot'; d.style.left = x + 'px'; d.style.top = y + 'px';
+    joy.insertBefore(d, ball);
+  }));
+
+  function renderUI() {
+    ball.style.left = (J_MIN + pos.x * (J_MAX - J_MIN)) + 'px';
+    ball.style.top  = (J_MIN + pos.y * (J_MAX - J_MIN)) + 'px';
+    hthumb.style.left = (S_MIN + pos.x * (S_MAX - S_MIN)) + 'px';
+    vthumb.style.top  = (S_MIN + pos.y * (S_MAX - S_MIN)) + 'px';
+    hslider.setAttribute('aria-valuenow', Math.round(pos.x * 100));
+    vslider.setAttribute('aria-valuenow', Math.round(pos.y * 100));
+  }
+
+  function update() { renderUI(); sendToRive(); }
+
+  function drag(el, onMove) {
+    el.addEventListener('pointerdown', e => {
+      if (followMouse) return;
+      el.setPointerCapture(e.pointerId);
+      el.classList.add('dragging');
+      onMove(e);
+      const move = ev => onMove(ev);
+      const up = () => {
+        el.classList.remove('dragging');
+        el.removeEventListener('pointermove', move);
+        el.removeEventListener('pointerup', up);
+        el.removeEventListener('pointercancel', up);
+      };
+      el.addEventListener('pointermove', move);
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+    });
+  }
+
+  drag(joy, e => {
+    const rc = joy.getBoundingClientRect();
+    pos.x = clamp01((e.clientX - rc.left - J_MIN) / (J_MAX - J_MIN));
+    pos.y = clamp01((e.clientY - rc.top  - J_MIN) / (J_MAX - J_MIN));
+    update();
+  });
+  drag(hslider, e => {
+    const rc = hslider.getBoundingClientRect();
+    pos.x = clamp01((e.clientX - rc.left - S_MIN) / (S_MAX - S_MIN));
+    update();
+  });
+  drag(vslider, e => {
+    const rc = vslider.getBoundingClientRect();
+    pos.y = clamp01((e.clientY - rc.top - S_MIN) / (S_MAX - S_MIN));
+    update();
+  });
+
+  toggle.addEventListener('click', () => {
+    followMouse = !followMouse;
+    toggle.setAttribute('aria-checked', String(followMouse));
+    panel.classList.toggle('locked', followMouse);
+    if (!followMouse) sendToRive();
+  });
+
+  window.addEventListener('resize', () => requestAnimationFrame(sendToRive));
+  renderUI();
+})();
+</script>
+</body>
+</html>
